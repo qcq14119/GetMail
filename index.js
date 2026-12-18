@@ -3,9 +3,12 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual, scrypt } from "no
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppError, authority, authorizationScope, microsoft } from "./microsoft.js";
+import { AppError, authority, authorizationScope, channelForScope, deviceClientId, deviceVerificationUrl, microsoft } from "./microsoft.js";
+import { imapMail } from "./imap.js";
+import { fetchRemoteImage, inlineRemoteImages } from "./mail-html.js";
 import { openStore, exportBackup, readBackup } from "./storage.js";
 import { parseImport, groupImportRows, clientIdPattern, emailPattern, normalizeEmail } from "./public/import-parser.js";
+import { keepAliveDue, keepAliveIntervalOptions, normalizeKeepAlive } from "./keepalive.js";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const maxImport = 512_000;
@@ -13,31 +16,34 @@ const digest = (value) => createHash("sha256").update(value).digest();
 const derive = promisify(scrypt);
 const folderNames = { inbox: "inbox", junk: "junkemail" };
 
-function publicAccount({ id, email, clientId, refreshToken, checkedAt, needsAuth, source }, access) {
+function publicAccount({ id, email, clientId, refreshToken, checkedAt, needsAuth, source, health, channel, recoveryEmail, lastKeepAliveAt, keepAliveState }, access) {
   return {
-    id, email, checkedAt, needsAuth, source, accessExpiresAt: access?.expiresAt,
-    status: needsAuth ? "需要重新授权" : !refreshToken ? "待授权" : !clientId ? "缺少 Client ID" :
+    id, email, checkedAt, needsAuth, source, health, channel, accessExpiresAt: access?.expiresAt,
+    recoveryEmail: recoveryEmail || "", lastKeepAliveAt: lastKeepAliveAt || 0, keepAliveState: keepAliveState || "",
+    status: health === "expired" ? "令牌已过期" : needsAuth ? "需要重新授权" : !refreshToken ? "待授权" : !clientId ? "缺少 Client ID" :
       checkedAt ? "上次验证成功" : "令牌尚未验证"
   };
 }
 
-function accountRecord(email, clientId = "", refreshToken = "", source = "import") {
-  return { id: randomUUID(), revision: randomUUID(), email, clientId, refreshToken, source };
+function accountRecord(email, clientId = "", refreshToken = "", source = "import", recoveryEmail = "", recoveryPassword = "") {
+  return { id: randomUUID(), revision: randomUUID(), email, clientId, refreshToken, source, recoveryEmail, recoveryPassword };
 }
 
 function backupAccounts(data) {
   if (!Array.isArray(data)) throw new Error("Backup records");
-  return data.map(({ email, clientId, refreshToken, source }) => {
+  return data.map(({ email, clientId, refreshToken, source, recoveryEmail = "", recoveryPassword = "" }) => {
     if (typeof email !== "string" || !emailPattern.test(email) ||
         typeof clientId !== "string" || (clientId && !clientIdPattern.test(clientId)) ||
         typeof refreshToken !== "string" || refreshToken.length > maxImport ||
-        !["import", "microsoft"].includes(source) ||
+        typeof recoveryEmail !== "string" || (recoveryEmail && !emailPattern.test(recoveryEmail)) ||
+        typeof recoveryPassword !== "string" || recoveryPassword.length > 4096 ||
+        !["import", "microsoft", "device"].includes(source) ||
         (source === "microsoft" && (!clientId || !refreshToken))) throw new Error("Backup record");
-    return accountRecord(normalizeEmail(email), clientId, refreshToken, source);
+    return accountRecord(normalizeEmail(email), clientId, refreshToken, source, recoveryEmail, recoveryPassword);
   });
 }
 
-export function createApp(config, ms = microsoft()) {
+export function createApp(config, ms = microsoft(), imap = imapMail()) {
   const origin = new URL(config.appUrl).origin;
   const redirectUri = `${origin}/auth/microsoft/callback`;
   const secureCookie = origin.startsWith("https:");
@@ -62,6 +68,7 @@ export function createApp(config, ms = microsoft()) {
   const cached = new Map();
   const refreshing = new Map();
   const authorizations = new Map();
+  const deviceFlows = new Map();
   app.disable("x-powered-by");
   app.use((req, res, next) => {
     res.set({
@@ -91,15 +98,21 @@ export function createApp(config, ms = microsoft()) {
     const lifetime = Number(token.expires_in);
     const entry = {
       revision: account.revision, value: token.access_token,
+      channel: account.source === "microsoft" ? "graph" : channelForScope(token.scope),
       expiresAt: Date.now() + (Number.isFinite(lifetime) && lifetime > 0 ? lifetime * 1000 : 0)
     };
     cached.set(account.id, entry);
     return entry;
   }
 
-  async function refreshAccount(account) {
+  async function refreshAccount(account, { force = false } = {}) {
     const appRegistration = oauth;
-    if (account.needsAuth || !account.refreshToken) throw new AppError(409, "请先用 Microsoft 授权。", "reauthorize");
+    if (!account.refreshToken) throw new AppError(409, "请先用 Microsoft 授权。", "reauthorize");
+    // 微软自授权流程保持原样：source=microsoft 且已标记 needsAuth 时仍先走授权。
+    // 导入号不拦：令牌是否过期要靠实际交换判定，体检（force）同理。
+    if (account.needsAuth && account.source === "microsoft" && !force) {
+      throw new AppError(409, "请先用 Microsoft 授权。", "reauthorize");
+    }
     if (!account.clientId) throw new AppError(409, "请补齐原应用的 Client ID，或用 Microsoft 授权。", "client");
     if (account.source === "microsoft" && (!hasOAuth() || account.clientId.toLowerCase() !== oauth.clientId.toLowerCase())) {
       throw new AppError(422, "请配置原 Microsoft 应用，或用当前应用重新授权。", "client");
@@ -110,6 +123,11 @@ export function createApp(config, ms = microsoft()) {
     } catch (error) {
       if (account.source === "microsoft" && appRegistration !== oauth) throw new AppError(409, "微软应用配置已更新，请重试。");
       if (error.code === "reauthorize") editCurrent(account, (current) => { current.needsAuth = true; });
+      if (error.code === "expired") editCurrent(account, (current) => {
+        current.needsAuth = true;
+        current.health = "expired";
+        current.checkedAt = Date.now();
+      });
       throw error;
     }
     if (account.source === "microsoft" && appRegistration !== oauth) throw new AppError(409, "微软应用配置已更新，请重试。");
@@ -119,9 +137,82 @@ export function createApp(config, ms = microsoft()) {
         current.refreshToken = token.refresh_token;
       }
       current.checkedAt = Date.now();
+      current.health = "ok";
+      current.needsAuth = false;
+      current.channel = account.source === "microsoft" ? "graph" : channelForScope(token.scope);
       return current;
     });
     return cacheToken(updated, token);
+  }
+
+  // 一键体检：只做令牌交换判定死活，并把结果（health/channel/轮换后的令牌）落盘。
+  async function checkAccount(account) {
+    const base = { id: account.id, email: account.email };
+    if (!account.refreshToken) return { ...base, state: "unauthorized" };
+    if (!account.clientId) return { ...base, state: "missing-client" };
+    try {
+      const entry = await refreshAccount(account, { force: true });
+      return { ...base, state: "ok", channel: entry.channel || "graph" };
+    } catch (error) {
+      if (error.code === "expired") return { ...base, state: "expired" };
+      return { ...base, state: "error", code: error.code, error: error.message };
+    }
+  }
+
+  // 保活：强制走一次令牌交换（轮换后的新令牌由 refreshAccount 落盘），再读一次收件箱验证可读。
+  // 结果记在账号的 lastKeepAliveAt / keepAliveState 上，死号提前暴露，不等收码时才发现。
+  const keepAliveSettings = () => normalizeKeepAlive(settings.keepAlive);
+  let keepAliveStatus = null;
+  let keepAliveRunning = false;
+  const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+
+  async function keepAliveAccount(account) {
+    const base = { id: account.id, email: account.email };
+    if (!account.refreshToken) return { ...base, state: "unauthorized" };
+    if (!account.clientId) return { ...base, state: "missing-client" };
+    let state = "ok";
+    let failure = null;
+    try {
+      await refreshAccount(account, { force: true });
+      await readMail(account.id,
+        (access) => ms.list(access, "inbox"),
+        (access, email) => imap.list(access, email, "inbox"));
+    } catch (error) {
+      state = error.code === "expired" ? "expired" : error.code === "reauthorize" ? "needs-auth" : "error";
+      failure = { code: error.code, error: error.message };
+    }
+    try {
+      editCurrent(findAccount(account.id), (current) => {
+        current.lastKeepAliveAt = Date.now();
+        current.keepAliveState = state;
+      });
+    } catch { /* 账号刚被更新，保活结果不落盘也不影响令牌轮换本身 */ }
+    return { ...base, state, ...failure };
+  }
+
+  async function runKeepAlive({ all = false } = {}) {
+    if (keepAliveRunning) return { skipped: true };
+    keepAliveRunning = true;
+    const summary = { total: 0, ok: 0, expired: 0, failed: 0 };
+    try {
+      const { intervalDays } = keepAliveSettings();
+      const now = Date.now();
+      const targets = store.all().filter((account) =>
+        account.refreshToken && (all || keepAliveDue(account, now, intervalDays)));
+      summary.total = targets.length;
+      for (const [index, account] of targets.entries()) {
+        const result = await keepAliveAccount(account);
+        if (result.state === "ok") summary.ok += 1;
+        else if (result.state === "expired") summary.expired += 1;
+        else summary.failed += 1;
+        // 逐个错峰，避免同一出口短时间密集交换令牌触发微软风控。
+        if (index < targets.length - 1) await sleep(6_000 + Math.random() * 6_000);
+      }
+      keepAliveStatus = { lastRunAt: Date.now(), summary };
+      return summary;
+    } finally {
+      keepAliveRunning = false;
+    }
   }
 
   function accessFor(id, rejected) {
@@ -137,15 +228,17 @@ export function createApp(config, ms = microsoft()) {
     return pending.promise;
   }
 
-  async function readMail(id, read) {
+  async function readMail(id, graphRead, imapRead) {
     let entry = await accessFor(id);
+    const run = (current) => current.channel === "imap" ?
+      imapRead(current.value, findAccount(id).email) : graphRead(current.value);
     let result;
     try {
-      result = await read(entry.value);
+      result = await run(entry);
     } catch (error) {
       if (error.code !== "access") throw error;
       entry = await accessFor(id, entry);
-      result = await read(entry.value);
+      result = await run(entry);
     }
     const account = findAccount(id);
     if (account.revision !== entry.revision) {
@@ -223,7 +316,10 @@ export function createApp(config, ms = microsoft()) {
   }
 
   function publicSettings() {
-    return { username: username(), clientId: oauth.clientId, hasOAuth: hasOAuth(), redirectUri };
+    return {
+      username: username(), clientId: oauth.clientId, hasOAuth: hasOAuth(), redirectUri,
+      keepAlive: keepAliveSettings(), keepAliveStatus
+    };
   }
 
   app.get("/api/settings", (req, res) => res.json(publicSettings()));
@@ -263,6 +359,22 @@ export function createApp(config, ms = microsoft()) {
     res.json(publicSettings());
   });
 
+  app.post("/api/settings/keepalive", (req, res) => {
+    const { enabled, intervalDays } = req.body || {};
+    if (typeof enabled !== "boolean" || !keepAliveIntervalOptions.includes(Number(intervalDays))) {
+      throw new AppError(400, "请选择保活间隔。");
+    }
+    const next = { ...settings, keepAlive: { enabled, intervalDays: Number(intervalDays) } };
+    store.saveSettings(next);
+    settings = next;
+    res.json(publicSettings());
+  });
+
+  app.post("/api/keepalive/run", async (req, res) => {
+    const summary = await runKeepAlive({ all: true });
+    res.json({ summary, keepAliveStatus, accounts: listAccounts() });
+  });
+
   app.get("/api/accounts", (req, res) => res.json({ accounts: listAccounts(), hasOAuth: hasOAuth() }));
   function importAccounts(rows, choices = {}) {
     if (!choices || typeof choices !== "object" || Array.isArray(choices)) throw new AppError(400, "请选择要保留的账号。");
@@ -280,9 +392,15 @@ export function createApp(config, ms = microsoft()) {
           if (current && choice === 0) { skipped += candidates.length; continue; }
           throw new AppError(409, "有重复邮箱，请重新核对并选择要保留的版本。");
         }
-        const entry = accountRecord(email, selected.clientId.trim(), selected.refreshToken.trim(), selected.source);
+        const entry = accountRecord(email, selected.clientId.trim(), selected.refreshToken.trim(), selected.source,
+          (selected.recoveryEmail || "").trim(), selected.recoveryPassword || "");
         if (current) {
-          Object.assign(current, entry, { id: current.id, checkedAt: undefined, needsAuth: false });
+          // 新导入行没带恢复邮箱时，保留账号上已有的，别把接管信息冲掉。
+          if (!entry.recoveryEmail && current.recoveryEmail) {
+            entry.recoveryEmail = current.recoveryEmail;
+            entry.recoveryPassword = current.recoveryPassword || "";
+          }
+          Object.assign(current, entry, { id: current.id, checkedAt: undefined, needsAuth: false, health: undefined, channel: undefined });
           replacedIds.push(current.id);
         } else accounts.push(entry);
         imported += 1;
@@ -303,8 +421,8 @@ export function createApp(config, ms = microsoft()) {
   });
 
   app.post("/api/accounts/:id/credentials/view", (req, res) => {
-    const { clientId, refreshToken } = findAccount(req.params.id);
-    res.json({ clientId, refreshToken });
+    const { clientId, refreshToken, recoveryEmail, recoveryPassword } = findAccount(req.params.id);
+    res.json({ clientId, refreshToken, recoveryEmail: recoveryEmail || "", recoveryPassword: recoveryPassword || "" });
   });
 
   app.post("/api/accounts/:id/credentials", (req, res) => {
@@ -330,7 +448,7 @@ export function createApp(config, ms = microsoft()) {
       }
       const value = renamed ? (newToken ? nextToken : "") : (nextToken || account.refreshToken);
       if (renamed && !value) {
-        Object.assign(account, accountRecord(nextEmail), { id: original.id, checkedAt: undefined, needsAuth: false });
+        Object.assign(account, accountRecord(nextEmail), { id: original.id, checkedAt: undefined, needsAuth: false, health: undefined, channel: undefined });
         return true;
       }
       if (!renamed && sameClient && value === account.refreshToken) return false;
@@ -339,7 +457,7 @@ export function createApp(config, ms = microsoft()) {
         (hasOAuth() && nextClientId.toLowerCase() === oauth.clientId.toLowerCase()) ? "microsoft" : "import";
       Object.assign(account, {
         email: nextEmail, clientId: nextClientId, refreshToken: value, source, needsAuth: false,
-        revision: randomUUID(), checkedAt: undefined
+        revision: randomUUID(), checkedAt: undefined, health: undefined, channel: undefined
       });
       return true;
     });
@@ -361,17 +479,39 @@ export function createApp(config, ms = microsoft()) {
     res.json({ accounts: listAccounts() });
   });
 
+  app.post("/api/accounts/check-all", async (req, res) => {
+    const results = [];
+    for (const account of store.all()) results.push(await checkAccount(account));
+    res.json({ results, accounts: listAccounts() });
+  });
+  app.post("/api/accounts/:id/check", async (req, res) => {
+    const result = await checkAccount(findAccount(req.params.id));
+    res.json({ result, accounts: listAccounts() });
+  });
+
   app.get("/api/accounts/:id/mail", async (req, res) => {
     const { id } = req.params;
     const folder = req.query.folder || "inbox";
     if (typeof folder !== "string" || !Object.hasOwn(folderNames, folder)) throw new AppError(400, "找不到这个邮件文件夹。");
-    const { result: messages, account } = await readMail(id, (access) => ms.list(access, folderNames[folder]));
+    const { result: messages, account } = await readMail(id,
+      (access) => ms.list(access, folderNames[folder]),
+      (access, email) => imap.list(access, email, folder));
     res.json({ messages, account });
   });
   app.get("/api/accounts/:id/mail/:messageId", async (req, res) => {
     const { id, messageId } = req.params;
+    const folder = req.query.folder === "junk" ? "junk" : "inbox";
     if (!/^[A-Za-z0-9_+=/-]{1,2048}$/.test(messageId)) throw new AppError(400, "邮件编号有误。");
-    const { result: message, account } = await readMail(id, (access) => ms.message(access, messageId));
+    const { result: message, account } = await readMail(id,
+      (access) => ms.message(access, messageId),
+      (access, email) => imap.message(access, email, folder, messageId));
+    // 详情才代抓远程图片内嵌（列表不处理）：浏览器直连图床可能被线路/Referer 挡住，
+    // 服务器抓回换成 data URI 后与 cid 内嵌图一致地显示。代抓整体失败也不阻断阅读。
+    if (message?.bodyHtml) {
+      try {
+        message.bodyHtml = await inlineRemoteImages(message.bodyHtml, fetchRemoteImage);
+      } catch { /* 保留原正文 */ }
+    }
     res.json({ message, account });
   });
   app.post("/api/accounts/:id/authorize", (req, res) => {
@@ -394,6 +534,100 @@ export function createApp(config, ms = microsoft()) {
     res.json({ url: `${authority}/authorize?${query}` });
   });
 
+  // 设备码授权：只有账密、没有令牌的账号用这条路。不需要自建应用，
+  // 用户在微软官方页输码登录一次，令牌绑到第三方公共客户端（Thunderbird）上存回账号。
+  // 令牌抓取在服务端后台轮询完成：浏览器标签被切走、刷新，都不会丢掉已完成的授权。
+  async function settleDeviceToken(flow, token) {
+    if (typeof token.refresh_token !== "string" || !token.refresh_token) {
+      flow.detail = "微软没有返回 refresh_token。";
+      return "error";
+    }
+    // 设备码令牌只有 IMAP 权限、调不了 Graph 的 /me；用 IMAP 登录本身核验身份：
+    // XOAUTH2 的用户名是目标邮箱，令牌若是别的账号签发的，认证必然失败。瞬时故障重试一次。
+    // 失败细节留在 flow.detail 里随状态返回页面，便于定位是登错账号还是通道问题。
+    let verified = false;
+    let lastError = null;
+    for (let attempt = 0; attempt < 2 && !verified; attempt += 1) {
+      try {
+        await imap.list(token.access_token, flow.account.email, "inbox");
+        verified = true;
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0) await sleep(2000);
+      }
+    }
+    // 验证没通过也保存令牌（状态记为 saved）：新同意的授权下发到 IMAP 前端常有分钟级延迟，
+    // 令牌本身是好的，扔掉反而让用户无限重走登录。登错账号的令牌留着也无害——
+    // 读信时用户名始终是本账号邮箱，别人的令牌认证不过，体检会把它标出来。
+    try {
+      const updated = editCurrent(flow.account, (current) => {
+        Object.assign(current, {
+          clientId: deviceClientId, refreshToken: token.refresh_token, source: "device",
+          revision: randomUUID(), needsAuth: false,
+          channel: channelForScope(token.scope),
+          ...(verified ? { checkedAt: Date.now(), health: "ok" } : {})
+        });
+        return current;
+      });
+      cacheToken(updated, token);
+    } catch {
+      return "error";
+    }
+    if (!verified) {
+      flow.detail = `IMAP 验证失败（${lastError?.code || "unknown"}：${lastError?.message || "无详情"}）；令牌范围：${token.scope || "未返回"}`;
+      return "saved";
+    }
+    return "ok";
+  }
+
+  function runDeviceFlow(flow, intervalSeconds) {
+    const tick = async () => {
+      if (flow.state !== "pending") return;
+      if (flow.expiresAt < Date.now()) {
+        flow.state = "expired";
+        return;
+      }
+      let delay = intervalSeconds;
+      try {
+        const result = await ms.deviceToken(flow.deviceCode);
+        if (result.state === "ok") flow.state = await settleDeviceToken(flow, result.token);
+        else if (result.state === "slow") delay += 5;
+        else if (result.state !== "pending") flow.state = result.state;
+      } catch { /* 网络瞬时故障：等下一轮，直到设备码过期 */ }
+      if (flow.state === "pending") flow.timer = setTimeout(tick, delay * 1000);
+    };
+    flow.timer = setTimeout(tick, intervalSeconds * 1000);
+  }
+
+  app.post("/api/accounts/:id/device-authorize", async (req, res) => {
+    const account = findAccount(req.params.id);
+    const issued = await ms.deviceCode();
+    for (const [key, pending] of deviceFlows) {
+      if (pending.state !== "pending" || pending.expiresAt < Date.now()) {
+        clearTimeout(pending.timer);
+        deviceFlows.delete(key);
+      }
+    }
+    if (deviceFlows.size >= 20) throw new AppError(429, "设备码请求过多，请稍后再试。");
+    const id = randomUUID();
+    const flow = { account, deviceCode: issued.deviceCode, expiresAt: Date.now() + issued.expiresIn * 1000, state: "pending", timer: null };
+    deviceFlows.set(id, flow);
+    runDeviceFlow(flow, issued.interval);
+    res.json({ flow: id, userCode: issued.userCode, verificationUrl: deviceVerificationUrl, expiresIn: issued.expiresIn, interval: issued.interval });
+  });
+
+  app.post("/api/accounts/:id/device-authorize/poll", (req, res) => {
+    const account = findAccount(req.params.id);
+    const { flow: flowId } = req.body || {};
+    const flow = typeof flowId === "string" && deviceFlows.get(flowId);
+    if (!flow || flow.account.id !== account.id) throw new AppError(404, "设备码已失效，请重新发起授权。");
+    if (flow.state === "pending" && flow.expiresAt < Date.now()) flow.state = "expired";
+    if (flow.state === "ok" || flow.state === "saved") {
+      return res.json({ state: flow.state, accounts: listAccounts(), ...(flow.detail ? { detail: flow.detail } : {}) });
+    }
+    res.json({ state: flow.state, ...(flow.detail ? { detail: flow.detail } : {}) });
+  });
+
   function backupPassword(req) {
     const { password } = req.body || {};
     if (typeof password !== "string" || password.length < 12 || password.length > 256) {
@@ -407,7 +641,8 @@ export function createApp(config, ms = microsoft()) {
     if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== "string")) throw new AppError(400, "请选择要导出的邮箱。");
     const selected = new Set(ids);
     const accounts = store.all().filter(({ id }) => selected.has(id))
-      .map(({ email, clientId, refreshToken, source }) => ({ email, clientId, refreshToken, source }));
+      .map(({ email, clientId, refreshToken, source, recoveryEmail, recoveryPassword }) =>
+        ({ email, clientId, refreshToken, source, recoveryEmail: recoveryEmail || "", recoveryPassword: recoveryPassword || "" }));
     if (accounts.length !== selected.size) throw new AppError(409, "邮箱列表已更新，请重新选择。");
     const backup = await exportBackup(accounts, password);
     res.attachment(`getmail-accounts-${new Date().toISOString().slice(0, 10)}.json`).json(backup);
@@ -441,6 +676,14 @@ export function createApp(config, ms = microsoft()) {
     console.error("GetMail request failed", error.name, error.code || "");
     res.status(500).json({ error: "GetMail 暂时无法处理请求。" });
   });
+
+  // 保活调度：启动后 2 分钟先跑一轮，之后每小时检查一次到期账号。
+  // 定时器 unref，不拖住进程退出；测试建的 app 不受影响。
+  if (config.scheduler !== false) {
+    const tick = () => { if (keepAliveSettings().enabled) runKeepAlive().catch(() => {}); };
+    setTimeout(tick, 120_000).unref?.();
+    setInterval(tick, 3_600_000).unref?.();
+  }
   return app;
 }
 

@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../index.js";
-import { microsoft } from "../microsoft.js";
+import { microsoft, channelForScope } from "../microsoft.js";
+import { parseMessageSource } from "../imap.js";
 import { parseImport } from "../public/import-parser.js";
+import { extractVerificationCode } from "../public/verification-code.js";
 
 const clientId = "00000000-0000-4000-8000-000000000001";
 const password = "test-app-password";
@@ -58,9 +60,16 @@ test("import, isolated mail, refresh rotation, OAuth callback, and encrypted mig
     if (url.pathname === "/v1.0/me") return reply({ mail: token === "wrong-user" ? "other@example.com" : "pending@example.com" });
     const mail = { id: "message/1=", subject: `For ${token}`, from: { emailAddress: { name: "Sender" } }, bodyPreview: "Snippet" };
     if (url.pathname.includes("/mailFolders/")) return reply({ value: url.pathname.includes("/inbox/") ? [mail] : [] });
-    assert.equal(options.headers.Prefer, 'outlook.body-content-type="text"');
+    assert.equal(options.headers.Prefer, 'outlook.body-content-type="html"');
     assert.equal(decodeURIComponent(url.pathname), "/v1.0/me/messages/message/1=");
-    return reply({ ...mail, body: { contentType: "text", content: "<b>Literal text</b>" } });
+    return reply({
+      ...mail,
+      body: { contentType: "html", content: '<p>Literal <b>text</b></p><img src="cid:logo1"><script>alert(1)</script>' },
+      attachments: [{
+        isInline: true, contentId: "logo1", contentType: "image/png",
+        contentBytes: Buffer.from("png-bytes").toString("base64")
+      }]
+    });
   });
 
   async function start(dataDir, dataKey = randomBytes(32), origin = "http://localhost:47863") {
@@ -106,7 +115,11 @@ test("import, isolated mail, refresh rotation, OAuth callback, and encrypted mig
   assert.equal((await inbox.json()).messages[0].subject, "For first-token");
   assert.deepEqual((await junk.json()).messages, []);
   assert.deepEqual(calls, ["first-token"]);
-  assert.equal((await (await api(`${mailPath}/message%2F1%3D`)).json()).message.body, "<b>Literal text</b>");
+  const detail = (await (await api(`${mailPath}/message%2F1%3D`)).json()).message;
+  assert.equal(detail.body, "Literal text");
+  assert.match(detail.bodyHtml, /<p>Literal <b>text<\/b><\/p>/);
+  assert.ok(detail.bodyHtml.includes(`data:image/png;base64,${Buffer.from("png-bytes").toString("base64")}`));
+  assert.doesNotMatch(detail.bodyHtml, /script|cid:/);
   assert.equal((await api(`/api/accounts/${expired.id}/mail`)).status, 409);
   assert.equal((await api(`/api/accounts/${offline.id}/mail`)).status, 503);
   const statuses = (await (await api("/api/accounts")).json()).accounts;
@@ -218,4 +231,158 @@ test("import, isolated mail, refresh rotation, OAuth callback, and encrypted mig
   const target = new URL((await authorize.json()).url);
   assert.equal(target.searchParams.get("redirect_uri"), "https://mail.example.com/auth/microsoft/callback");
   assert.match(authorize.headers.get("set-cookie"), /; Secure/);
+});
+
+test("invalid_grant classifies as expired and granted scope picks the mail channel", async () => {
+  const failing = microsoft(async () => Response.json(
+    { error: "invalid_grant", error_description: "AADSTS70000: The user could not be authenticated as the grant is expired." },
+    { status: 400 }));
+  await assert.rejects(
+    failing.refresh({ clientId, refreshToken: "dead-token", source: "import" }),
+    (error) => error.code === "expired" && error.status === 409);
+  const scoped = microsoft(async (input, options) => {
+    // 导入号刷新时不索要 Graph 范围，微软才不会拒绝商家令牌
+    assert.equal(options.body.get("scope"), null);
+    return Response.json({
+      access_token: "access", refresh_token: "rotated", expires_in: 3600,
+      scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+    });
+  });
+  const token = await scoped.refresh({ clientId, refreshToken: "seller-token", source: "import" });
+  assert.equal(channelForScope(token.scope), "imap");
+  assert.equal(channelForScope("https://graph.microsoft.com/Mail.Read offline_access"), "graph");
+  assert.equal(channelForScope("https://outlook.office.com/IMAP.AccessAsUser.All https://graph.microsoft.com/Mail.Read"), "graph");
+  assert.equal(channelForScope(undefined), "graph");
+});
+
+test("verification code extraction handles grouped and plain codes", () => {
+  assert.equal(extractVerificationCode("Your code is 123456", "snippet"), "123456");
+  assert.equal(extractVerificationCode("验证码 123-456，请勿泄露"), "123456");
+  assert.equal(extractVerificationCode("安全代码：123 456"), "123456");
+  assert.equal(extractVerificationCode("PIN 码 0420 已发送"), "0420");
+  assert.equal(extractVerificationCode("会议纪要与下周安排"), "");
+  assert.equal(extractVerificationCode("", undefined), "");
+  // 主题里先出现长订单号时，正文中的 6 位验证码仍应被找到（分组/6 位优先于 4–8 位兜底）
+  assert.equal(extractVerificationCode("订单 99887766 已发货", "您的验证码是 246810"), "246810");
+});
+
+test("parseMessageSource extracts the plain-text body from a sample eml", async () => {
+  const eml = [
+    "From: Svc <svc@example.com>",
+    "Subject: Login code 654321",
+    "Date: Mon, 16 Nov 2026 08:00:00 +0800",
+    "MIME-Version: 1.0",
+    'Content-Type: multipart/alternative; boundary="b1"',
+    "",
+    "--b1",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    "Your verification code is 654321.",
+    "--b1",
+    "Content-Type: text/html; charset=utf-8",
+    "",
+    "<p>Your verification code is <b>654321</b>.</p>",
+    "--b1--",
+    ""
+  ].join("\r\n");
+  const parsed = await parseMessageSource(Buffer.from(eml));
+  assert.equal(parsed.subject, "Login code 654321");
+  assert.equal(parsed.sender, "Svc");
+  assert.equal(parsed.address, "svc@example.com");
+  assert.match(parsed.receivedDateTime, /^2026-11-16T00:00:00/);
+  assert.match(parsed.text, /verification code is 654321/);
+});
+
+test("IMAP-scoped import accounts read via IMAP and check-all reports health", async (t) => {
+  const imapCalls = [];
+  const msStub = microsoft(async (input, options) => {
+    const url = new URL(input);
+    assert.equal(url.hostname, "login.microsoftonline.com");
+    const incoming = options.body.get("refresh_token");
+    if (incoming === "imap-dead-token") return Response.json({ error: "invalid_grant" }, { status: 400 });
+    return Response.json({
+      access_token: `at-${incoming}`, refresh_token: incoming, expires_in: 3600,
+      scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/POP.AccessAsUser.All"
+    });
+  });
+  const imapStub = {
+    async list(accessToken, email, folder) {
+      imapCalls.push(["list", accessToken, email, folder]);
+      return [{ id: "42", subject: "Code 123456", sender: "Svc", address: "svc@example.com", receivedDateTime: "2026-11-16T00:00:00.000Z", snippet: "Your code is 123456" }];
+    },
+    async message(accessToken, email, folder, uid) {
+      imapCalls.push(["message", accessToken, email, folder, uid]);
+      return { id: uid, subject: "Code 123456", sender: "Svc", address: "svc@example.com", receivedDateTime: "2026-11-16T00:00:00.000Z", snippet: "Your code is 123456", body: "Your code is 123456" };
+    }
+  };
+  const app = createApp(
+    { appUrl: "http://localhost:47863", password, dataDir: await mkdtemp(join(tmpdir(), "getmail-imap-")), dataKey: randomBytes(32) },
+    msStub, imapStub);
+  const server = await new Promise((resolve) => {
+    const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const auth = "Basic " + Buffer.from(`getmail:${password}`).toString("base64");
+  const api = (endpoint, body) => fetch(base + endpoint, {
+    headers: { Authorization: auth, ...(body && { "Content-Type": "application/json", Origin: "http://localhost:47863" }) },
+    ...(body && { method: "POST", body: JSON.stringify(body) })
+  });
+
+  const imported = await (await api("/api/accounts/import", { text: [
+    `imap-live@example.com----pw----${clientId}----imap-live-token`,
+    `imap-dead@example.com--------${clientId}----imap-dead-token`
+  ].join("\n") })).json();
+  assert.equal(imported.imported, 2);
+  const [live, dead] = imported.accounts;
+
+  const inbox = await (await api(`/api/accounts/${live.id}/mail`)).json();
+  assert.equal(inbox.messages[0].id, "42");
+  assert.deepEqual(imapCalls[0], ["list", "at-imap-live-token", "imap-live@example.com", "inbox"]);
+  assert.equal(inbox.account.channel, "imap");
+  assert.equal(inbox.account.health, "ok");
+
+  const detail = await (await api(`/api/accounts/${live.id}/mail/42?folder=junk`)).json();
+  assert.equal(detail.message.body, "Your code is 123456");
+  assert.deepEqual(imapCalls[1], ["message", "at-imap-live-token", "imap-live@example.com", "junk", "42"]);
+
+  const deadMail = await api(`/api/accounts/${dead.id}/mail`);
+  assert.equal(deadMail.status, 409);
+  assert.equal((await deadMail.json()).code, "expired");
+
+  const check = await (await api("/api/accounts/check-all", {})).json();
+  const byEmail = new Map(check.results.map((result) => [result.email, result]));
+  assert.equal(byEmail.get("imap-live@example.com").state, "ok");
+  assert.equal(byEmail.get("imap-live@example.com").channel, "imap");
+  assert.equal(byEmail.get("imap-dead@example.com").state, "expired");
+  const deadAfter = check.accounts.find(({ id }) => id === dead.id);
+  assert.equal(deadAfter.health, "expired");
+  assert.equal(deadAfter.status, "令牌已过期");
+  const liveAfter = check.accounts.find(({ id }) => id === live.id);
+  assert.equal(liveAfter.health, "ok");
+  assert.equal(liveAfter.status, "上次验证成功");
+
+  const single = await (await api(`/api/accounts/${live.id}/check`, {})).json();
+  assert.equal(single.result.state, "ok");
+});
+
+test("aiturn five-field export keeps the protocol marker out of the refresh token", () => {
+  const [row] = parseImport(`seller@example.com----pw----${clientId}----M.seller-token----protocol=imap_xoauth2`, "");
+  assert.equal(row.included, true);
+  assert.equal(row.clientId, clientId);
+  assert.equal(row.refreshToken, "M.seller-token");
+  // 令牌本身含分隔符时仍完整保留，只有尾部的 protocol 标记段被剥掉
+  const [joined] = parseImport(`seller@example.com----pw----${clientId}----M.a----b----protocol=imap_xoauth2`, "");
+  assert.equal(joined.refreshToken, "M.a----b");
+});
+
+test("import rows expose the seller-declared protocol for the preview", () => {
+  const [withProtocol] = parseImport(`seller@example.com----pw----${clientId}----M.seller-token----protocol=imap_xoauth2`, "");
+  assert.equal(withProtocol.protocol, "imap_xoauth2");
+  const [withoutProtocol] = parseImport(`plain@example.com----pw----${clientId}----M.plain-token`, "");
+  assert.equal(withoutProtocol.protocol, "");
+  // 自定义分隔符下同样能识别
+  const [custom] = parseImport(`custom@example.com||pw||${clientId}||M.custom-token||protocol=imap_xoauth2`, "||");
+  assert.equal(custom.protocol, "imap_xoauth2");
+  assert.equal(custom.refreshToken, "M.custom-token");
 });

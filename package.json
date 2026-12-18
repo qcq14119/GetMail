@@ -3,12 +3,17 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=26 <27" },
+  "engines": {
+    "node": ">=26 <27"
+  },
   "scripts": {
     "start": "node index.js",
     "test": "node --test"
   },
   "dependencies": {
-    "express": "^5.3.0"
+    "express": "^5.3.0",
+    "imapflow": "^2.12.1",
+    "mailparser": "^3.14.4",
+    "sanitize-html": "^2.18.2"
   }
 }

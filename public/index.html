@@ -27,7 +27,7 @@
     </nav>
     <div class="workbench" id="workbench" data-view="accounts">
       <section class="pane accounts" aria-labelledby="accounts-heading">
-        <header class="pane-title"><h2 id="accounts-heading">邮箱</h2><span class="muted" id="account-count"></span></header>
+        <header class="pane-title"><h2 id="accounts-heading">邮箱</h2><span class="pane-tools"><span class="muted" id="account-count"></span><button class="button" id="check-all" type="button">体检全部</button></span></header>
         <div class="search"><input id="search" type="search" aria-label="搜索邮箱地址" placeholder="搜索邮箱地址"></div>
         <div class="export-actions" id="export-actions" hidden>
           <button class="button" id="export-all" type="button">全选</button>
@@ -47,6 +47,13 @@
           <strong id="token-status"></strong>
           <p class="muted" id="token-dates"></p>
           <button class="button" id="reauthorize" type="button">用 Microsoft 重新授权</button>
+          <button class="button" id="device-authorize" type="button">设备码授权（只有账密的号用这个）</button>
+          <div id="device-panel" hidden>
+            <p class="muted">打开 <a id="device-link" href="https://microsoft.com/link" target="_blank" rel="noopener noreferrer">microsoft.com/link</a>，登录这个邮箱并输入设备码（15 分钟内有效）。注意：输码页默认用浏览器当前登录的微软账号，务必确认页面上显示的是 <strong id="device-account-hint"></strong> 本身，不对就先在该页切换账号。</p>
+            <p><strong id="device-code" dir="ltr"></strong> <button class="button" id="device-copy" type="button">复制</button></p>
+            <p class="muted" id="device-status" role="status">等待你在微软页面完成登录…</p>
+            <button class="button" id="device-cancel" type="button">取消</button>
+          </div>
         </div>
         <div class="folders" aria-label="邮件文件夹" role="group">
           <button class="button folder" type="button" data-folder="inbox" aria-pressed="true">收件箱</button>
@@ -68,21 +75,6 @@
         <button class="button drawer-close" type="button" data-close aria-label="关闭导入">×</button>
       </header>
       <div class="drawer-body">
-        <div class="import-source" id="import-drop">
-          <div class="import-source-header">
-            <label for="import-text" id="import-text-label">账号文本</label>
-            <button class="button" id="choose-import-file" type="button">选择文件</button>
-            <input id="account-file" type="file" accept=".txt,.json,text/plain,application/json" hidden>
-          </div>
-          <p class="muted" id="import-file-name" hidden></p>
-          <textarea id="import-text" aria-describedby="import-drop-hint" autocomplete="off" spellcheck="false" maxlength="512000" placeholder="在此粘贴账号，每行一个邮箱" autofocus></textarea>
-          <p class="muted" id="import-drop-hint">也可拖入 TXT 或 GetMail 加密备份</p>
-          <div id="import-file-fields" hidden>
-            <label>导出密码<input id="account-file-password" type="password" autocomplete="off" maxlength="256"></label>
-            <button class="button" id="preview-file" type="button">解锁预览</button>
-            <button class="button" id="clear-import-file" type="button">改用文本</button>
-          </div>
-        </div>
         <div class="delimiter-fields" id="import-delimiter">
           <label>分隔符<select id="delimiter-mode">
             <option value="auto">自动解析</option>
@@ -91,6 +83,21 @@
           <label id="custom-delimiter-field" hidden>自定义分隔符
             <input id="custom-delimiter" type="text" placeholder="例如 | 或 ::" autocomplete="off" spellcheck="false" disabled>
           </label>
+        </div>
+        <div class="import-source" id="import-drop">
+          <div class="import-source-header">
+            <label for="import-text" id="import-text-label">账号文本</label>
+            <button class="button" id="choose-import-file" type="button">选择文件</button>
+            <input id="account-file" type="file" accept=".txt,.json,text/plain,application/json" hidden>
+          </div>
+          <p class="muted" id="import-file-name" hidden></p>
+          <textarea id="import-text" aria-describedby="import-drop-hint" autocomplete="off" spellcheck="false" maxlength="512000" placeholder="在此粘贴账号，每行一个邮箱" autofocus></textarea>
+          <p class="muted" id="import-drop-hint">也可拖入 TXT 或 GetMail 加密备份；粘贴后先在下方核对解析预览，确认无误再点「确认导入」</p>
+          <div id="import-file-fields" hidden>
+            <label>导出密码<input id="account-file-password" type="password" autocomplete="off" maxlength="256"></label>
+            <button class="button" id="preview-file" type="button">解锁预览</button>
+            <button class="button" id="clear-import-file" type="button">改用文本</button>
+          </div>
         </div>
         <section class="import-preview" id="import-preview" aria-labelledby="import-preview-heading" hidden>
           <h3 id="import-preview-heading">解析预览</h3>
@@ -106,7 +113,7 @@
       </div>
       <footer class="actions drawer-footer">
         <button class="button" type="button" data-close>取消</button>
-        <button class="button primary" id="save-import" type="submit" disabled>导入邮箱</button>
+        <button class="button primary" id="save-import" type="submit" disabled>确认导入</button>
       </footer>
     </form>
   </dialog>
@@ -144,11 +151,24 @@
     <div class="settings-tabs" role="group" aria-label="设置类别">
       <button class="button folder" id="settings-microsoft" type="button" aria-pressed="true">Microsoft 授权</button>
       <button class="button folder" id="settings-login" type="button" aria-pressed="false">工作台登录</button>
+      <button class="button folder" id="settings-keepalive" type="button" aria-pressed="false">保活</button>
     </div>
     <p class="muted" id="settings-status" role="status"></p>
     <form id="microsoft-settings-form">
-      <p class="muted"><a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">打开 Microsoft Entra</a></p>
-      <p class="muted">用有权管理 Entra 目录的账号注册应用，应用须支持个人 Microsoft 账号。收件邮箱请从邮箱列表发起授权。</p>
+      <p class="muted"><a href="https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener noreferrer">打开应用注册页（Azure 门户）</a></p>
+      <details class="muted">
+        <summary>第一次配置？展开看步骤（只需做一次，所有邮箱共用）</summary>
+        <ol>
+          <li>用你自己注册的、最稳的微软账号登录（应用挂在该账号名下，别用买的号）。</li>
+          <li>点「新注册」若提示「在目录外部创建应用程序的功能已被弃用」，说明这个账号没有目录：先点提示里的「注册 Azure」，用同一账号开通免费 Azure（需手机验证和绑卡验证身份，不会自动扣费），开通后回到本页再点「新注册」。老账号可能自带目录，可先换个老号试试；若有 365 开发租户且你是管理员，用租户管理员账号登录可直接注册（租户自带目录），但租户一旦过期回收，应用和令牌会一起失效。</li>
+          <li>点「新注册」：名称随意；支持的帐户类型选「任何组织目录中的帐户和个人 Microsoft 帐户」；重定向 URI 选 Web，填下方显示的回调地址。</li>
+          <li>在「API 权限」添加 Microsoft Graph 委托权限 Mail.Read、User.Read（已有可跳过）。</li>
+          <li>复制「概述」页的应用程序（客户端）ID，填到下方客户端 ID。</li>
+          <li>「证书和密码」→ 新客户端密码（期限选 24 个月）→ 立即复制「值」填到客户端密钥（只显示一次，别复制成「机密 ID」）。</li>
+          <li>保存后回邮箱列表，逐个点「用 Microsoft 授权」；授权成功会自动切到下一个待授权邮箱。</li>
+        </ol>
+      </details>
+      <p class="muted">收件邮箱请从邮箱列表发起授权。只有账密、没有令牌的邮箱不用注册应用：在邮箱详情点「设备码授权」，在微软官方页输码登录一次即可，令牌绑在第三方公共应用（Thunderbird）上、走 IMAP 通道读信，与此处的应用配置互不影响。</p>
       <label>Web 回调地址<input name="redirectUri" readonly></label>
       <label>客户端ID<input name="clientId" autocomplete="off" spellcheck="false" required></label>
       <label>客户端密钥<input name="clientSecret" type="password" autocomplete="new-password" maxlength="4096"></label>
@@ -160,6 +180,13 @@
       <label>当前密码<input name="currentPassword" type="password" autocomplete="current-password" required></label>
       <label>新密码<input name="newPassword" type="password" autocomplete="new-password" maxlength="256" required></label>
       <div class="actions"><button class="button" type="button" data-close-settings>关闭</button><button class="button primary" type="submit">保存登录信息</button></div>
+    </form>
+    <form id="keepalive-settings-form" hidden>
+      <p class="muted">定时给每个邮箱续期令牌并读一次收件箱验证，免得令牌长期不用被微软回收；过期的会提前标出来。每个邮箱按间隔到期才跑，账号之间自动错峰。</p>
+      <label><input name="enabled" type="checkbox"> 启用自动保活</label>
+      <label>保活间隔（天）<select name="intervalDays"><option value="3">3</option><option value="7">7</option><option value="14">14</option><option value="30">30</option></select></label>
+      <p class="muted" id="keepalive-status"></p>
+      <div class="actions"><button class="button" type="button" data-close-settings>关闭</button><button class="button" type="button" id="keepalive-run">立即保活全部</button><button class="button primary" type="submit">保存保活设置</button></div>
     </form>
   </dialog>
   <script type="module" src="/app.js"></script>

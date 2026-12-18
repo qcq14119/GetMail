@@ -3,15 +3,29 @@ export const clientIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const normalizeEmail = (value) => value.trim().toLowerCase();
 
 function readFields(fields, separator = "") {
-  const [email, password = "", third = "", fourth = "", ...tail] = fields;
+  const [email, password = "", third = "", fourth = "", ...rest] = fields;
   const clientId = fields.length >= 4 ? third : "";
   // A recognized Client ID fixes the first three column boundaries. The token can contain the separator.
   const tokenColumn = clientIdPattern.test(clientId.trim());
+  // aiturn 导出的第 5 段是 protocol=imap_xoauth2 这类元数据，不是令牌的一部分，要先剥掉；
+  // 剥掉的同时把协议值留下来，预览里可以标注卖家声明的取件通道。
+  const protocolMatch = tokenColumn && rest.length ? /^protocol=([a-z0-9_-]+)$/i.exec(rest[rest.length - 1].trim()) : null;
+  const tail = protocolMatch ? rest.slice(0, -1) : rest;
+  // 六段卖家格式在令牌后再带恢复邮箱+恢复密码：倒数第二段长得像邮箱时，
+  // 最后两段是恢复凭据而不是令牌的一部分（卖家密码为纯字母数字，不含分隔符）。
+  let recoveryEmail = "";
+  let recoveryPassword = "";
+  let tokenTail = tail;
+  if (tokenColumn && tail.length >= 2 && emailPattern.test(normalizeEmail(tail[tail.length - 2]))) {
+    recoveryEmail = tail[tail.length - 2].trim();
+    recoveryPassword = tail[tail.length - 1];
+    tokenTail = tail.slice(0, -2);
+  }
   const extra = tokenColumn ? [] : tail;
-  const refreshToken = fields.length === 3 ? third : tokenColumn ? [fourth, ...tail].join(separator) : fourth;
+  const refreshToken = fields.length === 3 ? third : tokenColumn ? [fourth, ...tokenTail].join(separator) : fourth;
   const valid = emailPattern.test(normalizeEmail(email)) && !extra.length &&
     (fields.length < 4 || (clientIdPattern.test(clientId.trim()) && refreshToken.trim()));
-  return { email, password, clientId, refreshToken, extra, valid: Boolean(valid) };
+  return { email, password, clientId, refreshToken, recoveryEmail, recoveryPassword, extra, valid: Boolean(valid), protocol: protocolMatch ? protocolMatch[1].toLowerCase() : "" };
 }
 
 function automaticFields(line) {

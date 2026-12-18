@@ -1,6 +1,6 @@
 # GetMail
 
-个人 Outlook / Hotmail 邮箱工作台。一次导入多个账号，点哪个邮箱就取哪个。收件箱和垃圾邮件各显示最近 30 封，正文以纯文本显示。
+个人 Outlook / Hotmail 邮箱工作台。一次导入多个账号，点哪个邮箱就取哪个。收件箱和垃圾邮件各显示最近 30 封，正文以纯文本显示。取件通道按令牌实际授权范围自动选择：Graph 授权走 Microsoft Graph；只有 outlook.office.com IMAP 授权的商家号走 IMAP XOAUTH2。邮件里检出的验证码会高亮成可点击复制的标签。
 
 ## 本地运行
 
@@ -21,9 +21,10 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 ## 导入和授权
 
-- 支持邮箱、邮箱加密码、邮箱加密码及 Refresh Token、邮箱加密码及 Client ID 和 Refresh Token。密码位可留空，导入后只保存邮箱和授权信息。
-- 一行一个账号。自动模式识别三、四横线。遇到拆分歧义或其他格式，选择自定义并在预览里核对每列。「本次导入」标记提交后会新增的行。
-- 商家 Refresh Token 需要同一应用的 Client ID，以及 Microsoft Graph 邮件读取权限。如果商家应用需要客户端密钥，或只授权了 IMAP，可以对自己有权操作的邮箱使用 Microsoft 重新授权。
+- 支持邮箱、邮箱加密码、邮箱加密码及 Refresh Token、邮箱加密码及 Client ID 和 Refresh Token。密码位可留空，导入后只保存邮箱和授权信息。aiturn 等商家站导出的五段格式（末段 `protocol=imap_xoauth2`）也可直接导入，该标记段会被识别并剥除、不会混进令牌。
+- 一行一个账号。自动模式识别三、四横线。遇到拆分歧义或其他格式，选择自定义并在预览里核对每列。「本次导入」标记提交后会新增的行。粘贴文本后若没有任何重复邮箱，会直接完成导入；只有出现重复邮箱时才需要在预览里选择保留版本。
+- 商家 Refresh Token 需要同一应用的 Client ID。这类令牌通常只有 outlook.office.com 的 IMAP/POP/SMTP 授权、没有 Graph 权限，GetMail 刷新时不索要 Graph 范围，交换后按微软返回的实际授权范围自动选通道：含 Graph 走 Graph，只有 IMAP 授权走 IMAP XOAUTH2（outlook.office365.com:993）取件，无需重新授权。如果商家应用需要客户端密钥，可以对自己有权操作的邮箱使用 Microsoft 重新授权。
+- 令牌死活：邮箱列表有状态圆点（绿=可用、红=令牌已过期、灰=未验证）。点「体检全部」会对所有账号逐个做令牌交换并更新状态；每个邮箱行尾的 ⟳ 可单独体检。令牌被微软判定过期（invalid_grant）时会明确显示「令牌已过期」，更换新令牌后状态自动恢复。
 - 要启用 Microsoft 授权，在 Microsoft Entra 注册支持个人 Microsoft 账号的应用。在「身份验证」添加 **Web** 重定向 URI（复制「设置 → Microsoft 授权」显示的地址），在「API 权限」添加 Microsoft Graph 委托权限 `Mail.Read`、`User.Read`。从应用「概述」复制应用程序（客户端）ID，在「证书和密码」创建客户端密码并立即复制「值」。将两项填入 GetMail 设置后即可授权。GetMail 会一并申请 `offline_access`。设置加密保存在本实例的数据库里，账号备份仅包含邮箱数据。
 - 如果微软授权后提示邮箱不匹配，请导入与微软返回的主邮箱或登录名相同的地址，再为该账号授权。
 
@@ -47,4 +48,4 @@ GitHub 只保存源码和配置模板。`.gitignore` 排除实际 `.env`、整�
 
 ## 验证
 
-`npm test` 使用模拟 Microsoft 响应验证主要 API 和授权回调。真实邮箱取件需要有效且具备对应权限的 Microsoft 授权。
+`npm test` 使用模拟 Microsoft 响应验证主要 API、授权回调、令牌错误分类（invalid_grant → 已过期）、按授权范围选通道、验证码提取与 IMAP 正文解析。真实邮箱取件需要有效令牌：Graph 授权走 Graph，只有 IMAP 授权的商家号走 IMAP。

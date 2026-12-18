@@ -1,4 +1,5 @@
 import { parseImport, groupImportRows, normalizeEmail } from "./import-parser.js";
+import { extractVerificationCode } from "./verification-code.js";
 
 const byId = (id) => document.getElementById(id);
 const workbench = byId("workbench");
@@ -9,6 +10,7 @@ const reader = byId("reader");
 const status = byId("status");
 const refresh = byId("refresh");
 const authorize = byId("reauthorize");
+const deviceAuthorize = byId("device-authorize");
 const currentEmail = byId("current-email");
 const credentialsForm = byId("credentials-form");
 const tokenField = credentialsForm.elements.refreshToken;
@@ -53,6 +55,9 @@ let messages = [];
 let selectedMessage;
 let mailRequest;
 let messageRequest;
+const mailCache = new Map();
+const AUTO_REFRESH_MS = 30_000;
+let autoRefreshTimer;
 let credentialsId;
 let savedCredentials;
 let exportSelection;
@@ -101,6 +106,26 @@ async function api(path, { body, signal } = {}) {
   return data;
 }
 
+async function copyValue(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    notice(`已复制 ${text}。`);
+  } catch {
+    notice(`复制失败，请手动复制：${text}`, true);
+  }
+}
+
+function codeChip(code, label = `验证码 ${code}`) {
+  const chip = element("span", label, "code-chip");
+  chip.title = "点击复制验证码";
+  chip.setAttribute("role", "button");
+  chip.addEventListener("click", (event) => {
+    event.stopPropagation();
+    copyValue(code);
+  });
+  return chip;
+}
+
 function renderToken() {
   const panel = byId("token-status").parentElement;
   panel.hidden = !account;
@@ -117,6 +142,8 @@ function renderToken() {
   const dates = [];
   if (account.status !== "待授权") dates.push("刷新令牌到期时间未知");
   if (account.checkedAt) dates.push(`上次验证 ${formattedTime(account.checkedAt)}`);
+  if (account.lastKeepAliveAt) dates.push(`上次保活 ${formattedTime(account.lastKeepAliveAt)}${account.keepAliveState && account.keepAliveState !== "ok" ? "（异常）" : ""}`);
+  if (account.recoveryEmail) dates.push(`恢复邮箱 ${account.recoveryEmail}`);
   if (account.accessExpiresAt) dates.push(`访问令牌预计到期 ${formattedTime(account.accessExpiresAt)}`);
   if (dates.length > 1) dates.push("北京时间");
   if (!hasOAuth) dates.push("微软授权待配置");
@@ -133,6 +160,7 @@ function renderAccounts() {
   for (const item of matches) {
     const row = element("div", "", "row account");
     row.dataset.id = item.id;
+    if (!exportSelection && item.id === account?.id) row.classList.add("selected");
     const button = element("button", "", "account-action");
     button.type = "button";
     button.setAttribute("aria-labelledby", `email-${item.id}`);
@@ -142,13 +170,57 @@ function renderAccounts() {
     const email = element("strong", item.email, "account-address");
     email.id = `email-${item.id}`;
     email.dir = "ltr";
-    const mailboxStatus = element("span", item.status, "muted");
+    const mailboxStatus = element("span", item.status, "muted status-line");
     mailboxStatus.id = `mailbox-status-${item.id}`;
+    mailboxStatus.dataset.health = item.health || "";
     caption.append(email, mailboxStatus);
     const marker = exportSelection ? element("span", exportSelection.has(item.id) ? "✓" : "", "export-check") :
       element("span", item.email[0].toUpperCase(), "avatar");
     marker.setAttribute("aria-hidden", "true");
     row.append(button, marker, caption);
+    if (!exportSelection) {
+      const checkOne = element("span", "⟳", "account-check");
+      checkOne.title = "体检这个邮箱的令牌";
+      checkOne.setAttribute("role", "button");
+      checkOne.setAttribute("aria-label", `体检 ${item.email}`);
+      checkOne.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        checkOne.classList.add("busy");
+        try {
+          const data = await api(`/api/accounts/${item.id}/check`, { body: {} });
+          replaceAccounts(data.accounts);
+          const { state } = data.result;
+          if (state === "ok") notice(`${item.email}：令牌可用。`);
+          else if (state === "expired") notice(`${item.email}：令牌已过期。`, true);
+          else notice(`${item.email}：体检未完成（${data.result.error || state}）。`, true);
+        } catch (error) {
+          notice(error.message, true);
+        }
+      });
+      row.append(checkOne);
+      const quick = element("div", "", "account-actions");
+      const openFolder = (name, label) => {
+        const action = element("button", label, "button account-quick");
+        action.type = "button";
+        action.addEventListener("click", (event) => {
+          event.stopPropagation();
+          selectAccount(item.id, name);
+        });
+        return action;
+      };
+      const removeOne = element("button", "删除", "button account-quick danger");
+      removeOne.type = "button";
+      removeOne.setAttribute("aria-label", `删除 ${item.email}`);
+      removeOne.addEventListener("click", (event) => {
+        event.stopPropagation();
+        // 复用既有移除确认流程：先备好它要读的账号上下文，再触发同一个入口。
+        credentialsId = item.id;
+        savedCredentials = { email: item.email };
+        byId("open-remove-account").click();
+      });
+      quick.append(openFolder("inbox", "收件箱"), openFolder("junk", "垃圾箱"), removeOne);
+      row.append(quick);
+    }
     if (exportSelection) row.dataset.selecting = "";
     let previousSelection = "";
     email.addEventListener("pointerdown", () => {
@@ -200,8 +272,27 @@ byId("cancel-export").addEventListener("click", () => {
   byId("open-export").focus();
 });
 
+// HTML 正文在沙箱 iframe 里渲染：注入 <base target="_blank"> 让所有链接走新标签，
+// 再补一段基础样式约束图片与表格宽度、掐掉横向滚动（固定宽表格/长链接容易撑出横滚），
+// 字体与页面保持协调。基础样式在 head、邮件自带样式在正文里更靠后，普通声明会被邮件样式覆盖
+// （这是想要的，邮件排版优先），带 !important 的几条（图片/表格限宽、禁横滚）则始终压得住。
+const mailFrameStyle = [
+  "body { margin: 0; padding: 2px; font-family: \"Instrument Sans\", \"Microsoft YaHei UI\", system-ui, sans-serif; font-size: 14px; line-height: 1.7; color: #142e31; overflow-wrap: anywhere; }",
+  "html, body { overflow-x: hidden !important; }",
+  "img { max-width: 100% !important; height: auto !important; }",
+  "table { max-width: 100% !important; }",
+  "td, th { word-break: break-word; }",
+  "pre { white-space: pre-wrap; }",
+  "a { color: #136956; overflow-wrap: anywhere; }"
+].join("\n");
+
+function mailDocument(bodyHtml) {
+  return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>${mailFrameStyle}</style></head><body>${bodyHtml}</body></html>`;
+}
+
 function renderReader(message, placeholder = "选择一封邮件查看正文。") {
   reader.replaceChildren();
+  reader.classList.remove("html-mode");
   if (!message) {
     reader.append(element("p", placeholder, "empty"));
     return;
@@ -211,7 +302,25 @@ function renderReader(message, placeholder = "选择一封邮件查看正文。"
   const identity = element("div");
   identity.append(element("b", message.sender), element("span", message.address, "muted"));
   sender.append(element("span", message.sender?.[0], "avatar"), identity, element("time", formattedTime(message.receivedDateTime)));
-  letter.append(element("h3", message.subject), sender, element("p", message.body || "（无正文）", "letter-body"));
+  letter.append(element("h3", message.subject), sender);
+  const code = extractVerificationCode(message.subject, message.body);
+  if (code) {
+    const row = element("div", "", "code-row");
+    row.append(codeChip(code, `验证码 ${code} · 点击复制`));
+    letter.append(row);
+  }
+  if (message.bodyHtml) {
+    // 头部信息（主题/发件人/验证码）留在 iframe 外的 DOM，iframe 只承载正文并占满剩余高度内部滚动。
+    // sandbox 只给 allow-popups：脚本与同源访问都被禁掉，链接靠 base target 在新标签打开。
+    reader.classList.add("html-mode");
+    const frame = element("iframe", "", "mail-frame");
+    frame.setAttribute("sandbox", "allow-popups");
+    frame.setAttribute("title", "邮件 HTML 正文");
+    frame.srcdoc = mailDocument(message.bodyHtml);
+    letter.append(frame);
+  } else {
+    letter.append(element("p", message.body || "（无正文）", "letter-body"));
+  }
   reader.append(letter);
 }
 
@@ -224,6 +333,8 @@ function renderMessages() {
     const line = element("span", "", "subject-line");
     line.append(element("strong", message.subject, "mail-title"), element("time", formattedTime(message.receivedDateTime)));
     button.append(line, element("span", message.sender, "muted"), element("span", message.snippet, "snippet"));
+    const code = extractVerificationCode(message.subject, message.snippet);
+    if (code) button.append(codeChip(code));
     button.addEventListener("click", () => openMessage(message.id, button));
     mailList.append(button);
   }
@@ -236,7 +347,11 @@ function updateAccount(updated) {
     account = updated;
     renderToken();
     const current = [...accountList.children].find((row) => row.dataset.id === updated.id);
-    if (current) current.querySelector(".muted").textContent = updated.status;
+    const statusNode = current?.querySelector(".status-line");
+    if (statusNode) {
+      statusNode.textContent = updated.status;
+      statusNode.dataset.health = updated.health || "";
+    }
   }
 }
 
@@ -247,40 +362,95 @@ function replaceAccounts(items) {
   renderToken();
 }
 
-function selectAccount(id) {
+function selectAccount(id, targetFolder = "inbox") {
   account = accounts.find((item) => item.id === id);
   if (!account) return;
-  folder = "inbox";
+  stopDevicePoll();
+  byId("device-panel").hidden = true;
+  folder = targetFolder;
   if (!exportSelection) {
-    for (const row of accountList.children) row.querySelector(".account-action")?.setAttribute("aria-pressed", row.dataset.id === id);
+    for (const row of accountList.children) {
+      row.querySelector(".account-action")?.setAttribute("aria-pressed", row.dataset.id === id);
+      row.classList.toggle("selected", row.dataset.id === id);
+    }
   }
   setView("mail");
   fetchFolder();
   if (window.matchMedia("(max-width: 820px)").matches) refresh.focus();
 }
 
-async function fetchFolder() {
-  mailRequest?.abort();
+function mailKey(id = account?.id, name = folder) {
+  return `${id}:${name}`;
+}
+
+function purgeMailCache(id) {
+  for (const key of mailCache.keys()) if (key.startsWith(`${id}:`)) mailCache.delete(key);
+}
+
+function stopAutoRefresh() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  autoRefreshTimer = undefined;
+}
+
+function startAutoRefresh() {
+  stopAutoRefresh();
+  if (!account || document.hidden) return;
+  autoRefreshTimer = setInterval(() => refreshMail(), AUTO_REFRESH_MS);
+}
+
+// 打开某个邮箱/文件夹：有缓存先渲染缓存（不转圈），随即静默刷新一次，并为它启动自动刷新。
+function fetchFolder() {
+  stopAutoRefresh();
   messageRequest?.abort();
-  messages = [];
   selectedMessage = undefined;
   renderToken();
-  renderMessages();
   renderReader();
-  if (!account) return setStatus("从邮箱列表选择一个账号。");
+  if (!account) {
+    messages = [];
+    renderMessages();
+    return setStatus("从邮箱列表选择一个账号。");
+  }
+  const cached = mailCache.get(mailKey());
+  if (cached) {
+    messages = cached;
+    renderMessages();
+    setStatus(cached.length ? `最近 ${cached.length} 封` : "此文件夹暂无邮件");
+  } else {
+    messages = [];
+    renderMessages();
+    setStatus("正在取件…");
+  }
+  refreshMail();
+  startAutoRefresh();
+}
+
+// 静默刷新当前邮箱/文件夹：进行中与失败时都保留已显示的列表，只有成功才替换缓存与列表；
+// 列表重渲染不动正文区，已打开的邮件保持打开。
+async function refreshMail() {
+  if (!account) return;
   const { id } = account;
+  const name = folder;
+  const key = mailKey(id, name);
+  mailRequest?.abort();
   const controller = new AbortController();
   mailRequest = controller;
-  setStatus("正在取件…");
   try {
-    const data = await api(`/api/accounts/${id}/mail?folder=${folder}`, { signal: controller.signal });
+    const data = await api(`/api/accounts/${id}/mail?folder=${name}`, { signal: controller.signal });
     if (controller.signal.aborted) return;
-    messages = data.messages;
+    mailCache.set(key, data.messages);
     updateAccount(data.account);
-    renderMessages();
-    setStatus(messages.length ? `最近 ${messages.length} 封` : "此文件夹暂无邮件");
+    if (account?.id === id && folder === name) {
+      messages = data.messages;
+      renderMessages();
+      setStatus(messages.length ? `最近 ${messages.length} 封` : "此文件夹暂无邮件");
+    }
   } catch (error) {
     if (controller.signal.aborted) return;
+    if (account?.id !== id || folder !== name) return;
+    if (mailCache.has(key)) {
+      setStatus("刷新失败，显示上次结果", true);
+      return;
+    }
     setStatus(error.message, true);
     try {
       const data = await api("/api/accounts", { signal: controller.signal });
@@ -289,6 +459,15 @@ async function fetchFolder() {
     } catch { /* Keep the original fetch error visible. */ }
   }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopAutoRefresh();
+  } else if (account) {
+    refreshMail();
+    startAutoRefresh();
+  }
+});
 
 async function openMessage(id, button) {
   messageRequest?.abort();
@@ -300,13 +479,19 @@ async function openMessage(id, button) {
   if (window.matchMedia("(max-width: 820px)").matches) viewButtons[2].focus();
   renderReader(null, "正在读取正文…");
   try {
-    const data = await api(`/api/accounts/${account.id}/mail/${encodeURIComponent(id)}`, { signal: controller.signal });
+    const data = await api(`/api/accounts/${account.id}/mail/${encodeURIComponent(id)}?folder=${folder}`, { signal: controller.signal });
     if (controller.signal.aborted) return;
     updateAccount(data.account);
     renderReader(data.message);
   } catch (error) {
     if (!controller.signal.aborted) renderReader(null, error.message);
   }
+}
+
+function channelLabel(protocol) {
+  if (protocol.startsWith("imap")) return "IMAP 通道";
+  if (protocol.startsWith("pop")) return "POP 通道";
+  return `${protocol} 通道`;
 }
 
 function previewImport() {
@@ -322,7 +507,7 @@ function previewImport() {
   const header = byId("import-headings");
   const hasExtra = rows.some((row) => row.extra?.length);
   header.replaceChildren();
-  for (const label of ["行", "账号", ...(fromFile ? [] : ["密码"]), "Client ID", "Refresh Token", ...(hasExtra ? ["其他字段"] : []), "本次导入"]) {
+  for (const label of ["行", "账号", ...(fromFile ? [] : ["密码"]), "Client ID", "Refresh Token", ...(hasExtra ? ["其他字段"] : []), "状态"]) {
     const heading = element("th", label);
     heading.scope = "col";
     header.append(heading);
@@ -355,7 +540,13 @@ function previewImport() {
       }
       tr.append(cell);
     });
-    const decision = element("td", valid && !conflict ? "是" : "—");
+    let state = "";
+    if (row.ambiguous) state = "有歧义，未导入";
+    else if (!valid) state = "未能解析";
+    else if (conflict && candidates[0] !== row) state = `与第 ${candidates[0].line} 行重复`;
+    else if (!conflict) state = (row.protocol ? `将导入 · ${channelLabel(row.protocol)}` : "将导入") + (row.recoveryEmail ? " · 含恢复邮箱" : "");
+    const decision = element("td", state);
+    if (state === "未能解析") decision.classList.add("problem");
     if (conflict && candidates[0] === row) {
       const select = element("select");
       select.setAttribute("aria-label", `保留 ${email}`);
@@ -381,12 +572,22 @@ function previewImport() {
   results.replaceChildren(fragment);
   byId("import-preview").hidden = !rows.length && (fromFile || !custom || Boolean(separator));
   byId("import-table").hidden = !rows.length;
-  byId("import-summary").textContent = pending ? "请为重复邮箱选择要保留的版本。" :
-    !fromFile && custom && !separator ? "输入分隔符后显示预览。" : rows.some((row) => row.ambiguous) ?
-    `共 ${rows.length} 行 · 可用自定义分隔符核对未拆开的行。` : `共 ${rows.length} 行`;
+  const failedLines = rows.filter((row) => !row.ambiguous && !groups.get(normalizeEmail(row.email))?.includes(row)).map((row) => row.line);
+  const ambiguousLines = rows.filter((row) => row.ambiguous).map((row) => row.line);
+  const parts = [];
+  if (!fromFile && custom && !separator) {
+    parts.push("输入分隔符后显示预览。");
+  } else if (rows.length) {
+    parts.push(`共 ${rows.length} 行，识别出 ${groups.size} 个账号`);
+    if (included) parts.push(`将导入 ${included} 个`);
+    if (pending) parts.push("有重复邮箱，请先选择要保留的版本");
+    if (ambiguousLines.length) parts.push(`第 ${ambiguousLines.join("、")} 行有歧义，未计入`);
+    if (failedLines.length) parts.push(`第 ${failedLines.join("、")} 行未能解析`);
+  }
+  byId("import-summary").textContent = parts.join(" · ");
   const save = byId("save-import");
   save.disabled = pending || !included;
-  save.textContent = included ? `导入 ${included} 个邮箱` : "导入邮箱";
+  save.textContent = included ? `确认导入 ${included} 个邮箱` : "确认导入";
 }
 
 const importDialog = byId("import-dialog");
@@ -571,6 +772,25 @@ function wireDialog(name, submit, prepare, clear, trigger = `open-${name}`) {
   });
 }
 
+function applyImportResult(data) {
+  search.value = "";
+  replaceAccounts(data.accounts);
+  setView("accounts");
+  for (const id of data.replacedIds) purgeMailCache(id);
+  if (data.replacedIds.includes(account?.id)) {
+    stopAutoRefresh();
+    mailRequest?.abort();
+    messageRequest?.abort();
+    messages = [];
+    selectedMessage = undefined;
+    renderMessages();
+    renderReader();
+    setStatus("邮箱授权已更新，点击邮箱重新取件。");
+  }
+  notice(`已导入 ${data.imported} 个邮箱。`);
+}
+
+// 导入只做本地解析与预览，必须由用户点「确认导入」才提交，不再自动落库。
 wireDialog("import", async () => {
   const fromFile = Boolean(fileImport);
   const choices = Object.fromEntries(importChoices);
@@ -586,19 +806,7 @@ wireDialog("import", async () => {
     }
     throw error;
   }
-  search.value = "";
-  replaceAccounts(data.accounts);
-  setView("accounts");
-  if (data.replacedIds.includes(account?.id)) {
-    mailRequest?.abort();
-    messageRequest?.abort();
-    messages = [];
-    selectedMessage = undefined;
-    renderMessages();
-    renderReader();
-    setStatus("邮箱授权已更新，点击邮箱重新取件。");
-  }
-  notice(`已导入 ${data.imported} 个邮箱。`);
+  applyImportResult(data);
 }, () => {
   resetImportFile();
   return true;
@@ -636,7 +844,9 @@ wireDialog("remove-account", async () => {
   const id = credentialsId;
   const data = await api(`/api/accounts/${id}/remove`, { body: {} });
   exportSelection?.delete(id);
+  purgeMailCache(id);
   if (account?.id === id) {
+    stopAutoRefresh();
     mailRequest?.abort();
     messageRequest?.abort();
     messages = [];
@@ -674,6 +884,7 @@ const settingsDialog = byId("settings-dialog");
 const settingsStatus = byId("settings-status");
 const microsoftForm = byId("microsoft-settings-form");
 const loginForm = byId("login-settings-form");
+const keepaliveForm = byId("keepalive-settings-form");
 let settingsBusy = false;
 
 function settingsMessage(message, problem = false) {
@@ -682,7 +893,7 @@ function settingsMessage(message, problem = false) {
 }
 
 function showSettingsTab(tab) {
-  for (const [name, form] of [["microsoft", microsoftForm], ["login", loginForm]]) {
+  for (const [name, form] of [["microsoft", microsoftForm], ["login", loginForm], ["keepalive", keepaliveForm]]) {
     form.hidden = name !== tab;
     byId(`settings-${name}`).setAttribute("aria-pressed", name === tab);
   }
@@ -696,6 +907,12 @@ function fillSettings(data) {
   microsoftForm.elements.clientId.value = data.clientId;
   microsoftForm.elements.clientSecret.value = "";
   byId("secret-hint").textContent = hasOAuth ? "客户端 ID 相同时，密钥留空可沿用。" : "填写 Entra 中的密钥「值」。";
+  keepaliveForm.elements.enabled.checked = data.keepAlive?.enabled !== false;
+  keepaliveForm.elements.intervalDays.value = String(data.keepAlive?.intervalDays || 7);
+  const last = data.keepAliveStatus;
+  byId("keepalive-status").textContent = last
+    ? `上次保活 ${formattedTime(last.lastRunAt)}：成功 ${last.summary.ok} · 过期 ${last.summary.expired} · 异常 ${last.summary.failed}`
+    : "尚未运行过保活。";
   renderToken();
 }
 
@@ -714,12 +931,12 @@ async function openSettings() {
 }
 
 byId("open-settings").addEventListener("click", openSettings);
-for (const tab of ["microsoft", "login"]) {
+for (const tab of ["microsoft", "login", "keepalive"]) {
   byId(`settings-${tab}`).addEventListener("click", () => { if (!settingsBusy) showSettingsTab(tab); });
 }
 settingsDialog.addEventListener("cancel", (event) => { if (settingsBusy) event.preventDefault(); });
-settingsDialog.addEventListener("close", () => { microsoftForm.reset(); loginForm.reset(); });
-for (const [kind, form] of [["microsoft", microsoftForm], ["login", loginForm]]) {
+settingsDialog.addEventListener("close", () => { microsoftForm.reset(); loginForm.reset(); keepaliveForm.reset(); });
+for (const [kind, form] of [["microsoft", microsoftForm], ["login", loginForm], ["keepalive", keepaliveForm]]) {
   form.querySelector("[data-close-settings]").addEventListener("click", () => { if (!settingsBusy) settingsDialog.close(); });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -730,10 +947,17 @@ for (const [kind, form] of [["microsoft", microsoftForm], ["login", loginForm]])
     try {
       const values = Object.fromEntries(new FormData(form));
       delete values.redirectUri;
+      if (kind === "keepalive") {
+        values.enabled = form.elements.enabled.checked;
+        values.intervalDays = Number(form.elements.intervalDays.value);
+      }
       const data = await api(`/api/settings/${kind}`, { body: values });
       if (kind === "microsoft") {
         fillSettings(data);
         settingsMessage("已保存。现在可为邮箱发起 Microsoft 授权。");
+      } else if (kind === "keepalive") {
+        fillSettings(data);
+        settingsMessage("保活设置已保存。");
       } else {
         loginForm.reset();
         loginForm.elements.username.value = data.username;
@@ -747,6 +971,105 @@ for (const [kind, form] of [["microsoft", microsoftForm], ["login", loginForm]])
     }
   });
 }
+
+byId("keepalive-run").addEventListener("click", async () => {
+  if (settingsBusy) return;
+  settingsBusy = true;
+  const button = byId("keepalive-run");
+  button.disabled = true;
+  button.textContent = "保活中…";
+  try {
+    const data = await api("/api/keepalive/run", { body: {} });
+    if (data.summary?.skipped) {
+      settingsMessage("保活正在运行中，稍后再看结果。");
+    } else {
+      replaceAccounts(data.accounts);
+      const s = data.summary;
+      settingsMessage(`保活完成：共 ${s.total} 个 · 成功 ${s.ok} · 过期 ${s.expired} · 异常 ${s.failed}`);
+      byId("keepalive-status").textContent = `上次保活 ${formattedTime(Date.now())}：成功 ${s.ok} · 过期 ${s.expired} · 异常 ${s.failed}`;
+    }
+  } catch (error) {
+    settingsMessage(error.message, true);
+  } finally {
+    settingsBusy = false;
+    button.disabled = false;
+    button.textContent = "立即保活全部";
+  }
+});
+
+// 设备码授权：发起后展示短码并轮询，用户在微软官方页输码登录，成功即存令牌。
+let devicePoll = null;
+function stopDevicePoll() {
+  if (devicePoll) {
+    clearTimeout(devicePoll.timer);
+    devicePoll = null;
+  }
+}
+
+async function pollDevice(flowId, intervalSeconds) {
+  const current = devicePoll;
+  if (!current || current.flow !== flowId || !account) return;
+  try {
+    const data = await api(`/api/accounts/${account.id}/device-authorize/poll`, { body: { flow: flowId } });
+    if (devicePoll !== current) return;
+    if (data.state === "pending" || data.state === "slow") {
+      const wait = (data.state === "slow" ? intervalSeconds + 5 : intervalSeconds) * 1000;
+      current.timer = setTimeout(() => pollDevice(flowId, intervalSeconds), wait);
+      return;
+    }
+    stopDevicePoll();
+    if (data.state === "ok") {
+      byId("device-panel").hidden = true;
+      replaceAccounts(data.accounts);
+      selectAccount(account.id);
+      notice("设备码授权已保存，这个邮箱现在可以取件了。");
+      return;
+    }
+    if (data.state === "saved") {
+      replaceAccounts(data.accounts);
+      renderToken();
+      byId("device-status").textContent =
+        `令牌已保存，但邮箱暂时没验证通过${data.detail ? `（${data.detail}）` : ""}。新授权下发常有几分钟延迟，等几分钟后点「收件箱」再试；若一直失败，可能是这个账号没开 IMAP，或刚才登录的不是这个账号。`;
+      return;
+    }
+    byId("device-status").textContent = ({
+      expired: "设备码已过期，请重新发起。",
+      denied: "你在微软页面拒绝或取消了授权。",
+      mismatch: "邮箱验证没通过：可能你登录的是另一个账号。令牌没有保存，请重试。",
+      error: "微软未能完成授权，请重试。"
+    }[data.state] || "授权未完成，请重试。") + (data.detail ? `（${data.detail}）` : "");
+  } catch (error) {
+    if (devicePoll === current) {
+      stopDevicePoll();
+      byId("device-status").textContent = error.message;
+    }
+  }
+}
+
+deviceAuthorize.addEventListener("click", async () => {
+  if (!account) return;
+  stopDevicePoll();
+  deviceAuthorize.disabled = true;
+  try {
+    const data = await api(`/api/accounts/${account.id}/device-authorize`, { body: {} });
+    byId("device-account-hint").textContent = account.email;
+    byId("device-code").textContent = data.userCode;
+    byId("device-link").href = data.verificationUrl;
+    byId("device-status").textContent = "等待你在微软页面完成登录…";
+    byId("device-panel").hidden = false;
+    devicePoll = { flow: data.flow, timer: null };
+    devicePoll.timer = setTimeout(() => pollDevice(data.flow, data.interval), data.interval * 1000);
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    deviceAuthorize.disabled = false;
+  }
+});
+byId("device-copy").addEventListener("click", () => copyValue(byId("device-code").textContent));
+byId("device-cancel").addEventListener("click", () => {
+  stopDevicePoll();
+  byId("device-panel").hidden = true;
+});
 
 authorize.addEventListener("click", async () => {
   if (!account) return;
@@ -763,7 +1086,30 @@ authorize.addEventListener("click", async () => {
     authorize.disabled = false;
   }
 });
-refresh.addEventListener("click", fetchFolder);
+refresh.addEventListener("click", () => {
+  // 手动刷新后重启自动刷新计时，避免紧接着又被自动刷新撞上。
+  refreshMail();
+  startAutoRefresh();
+});
+byId("check-all").addEventListener("click", async () => {
+  const button = byId("check-all");
+  if (button.disabled) return;
+  button.disabled = true;
+  button.textContent = "体检中…";
+  try {
+    const data = await api("/api/accounts/check-all", { body: {} });
+    replaceAccounts(data.accounts);
+    const ok = data.results.filter((result) => result.state === "ok").length;
+    const expired = data.results.filter((result) => result.state === "expired").length;
+    const other = data.results.length - ok - expired;
+    notice(`体检完成：可用 ${ok} 个${expired ? `，令牌已过期 ${expired} 个` : ""}${other ? `，其他状态 ${other} 个` : ""}。`, expired > 0);
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "体检全部";
+  }
+});
 byId("copy-email").addEventListener("click", async () => {
   const email = currentEmail.textContent;
   if (!email) return;
@@ -817,7 +1163,18 @@ try {
   const data = await api("/api/accounts");
   hasOAuth = data.hasOAuth;
   replaceAccounts(data.accounts);
-  if (oauth === "ok") selectAccount(callback.get("account"));
+  if (oauth === "ok") {
+    // 批量授权衔接：还有待授权的邮箱就直接切过去，省得回列表再点一遍。
+    const doneId = callback.get("account");
+    const pending = accounts.filter((item) => item.id !== doneId &&
+      (item.needsAuth || ["待授权", "需要重新授权", "令牌已过期"].includes(item.status)));
+    if (pending.length) {
+      selectAccount(pending[0].id);
+      notice(`微软授权已保存。已切到下一个待授权邮箱 ${pending[0].email}（还剩 ${pending.length} 个），点「用 Microsoft 授权」继续。`);
+    } else {
+      selectAccount(doneId);
+    }
+  }
 } catch (error) {
   notice(error.message, true);
 }
